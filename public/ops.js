@@ -93,6 +93,7 @@ export function applyOp(doc, op, newShareId) {
       const qty = Math.min(want, old.q);
       const sale = { id: op.id, item: op.item, list: list.id, to: clean(op.to, 40), qty, at: Number.isSafeInteger(op.at) ? op.at : 0, paid: false, up: false };
       if (Number.isInteger(op.price) && op.price >= 0 && op.price <= MAX_PRICE) sale.p = op.price;
+      if (typeof op.chat === 'string' && /^[A-Za-z0-9]{16}$/.test(op.chat)) sale.chat = op.chat;
       doc.sales.push(sale);
       if (qty < old.q) { old.q -= qty; if (old.s === 'pending') delete old.s; } else old.s = 'sold';
       return true;

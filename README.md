@@ -2,7 +2,7 @@
 
 A fan-made web app for iPhone Safari. Browse every NeeDoh, keep an inventory, a wish list and custom lists, and text anyone a live, read-only link to a single list. Light and dark mode.
 
-Items can have a price and be available, pending or sold out. People looking at a shared list can press "I want it", which notifies the list's owner and opens a chat. When the owner edits a shared list, people who asked for notifications get one, and the list shows exactly what changed since they last looked. The private Sold tab records who bought what, and whether it was paid for and picked up.
+Items can have a price and be available, pending or sold out. People looking at a shared list can press "I want it", which notifies the list's owner and opens a chat. Each person has one chat with the owner, whichever list they ask from, and the owner can tap an item in it to mark it pending or sold. When the owner edits a shared list, people who asked for notifications get one, and the list shows exactly what changed since they last looked. The private Sold tab records who bought what, and whether it was paid for and picked up.
 
 ## Run it on this computer
 

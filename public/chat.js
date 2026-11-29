@@ -11,9 +11,10 @@ export const newCid = () =>
 
 /**
  * send(text, cid) -> the updated chat, or throws an Error with a message to show.
- * read(upTo) is told the newest message seen. Returns {update(chat), close(), chatId}.
+ * item(message) -> {label, tap} for an "I want it" message: its status now, and what tapping it does.
+ * read(upTo) is told the newest message seen. Returns {update(chat), refresh(), close(), chatId}.
  */
-export function openChat(chat, { title, send, read, options, onclose }) {
+export function openChat(chat, { title, send, read, item, options, onclose }) {
   const log = h('div.chat-log', { role: 'log', 'aria-live': 'polite' });
   const problem = h('p.sub.chat-problem', { role: 'alert' });
   const box = h('textarea.field', { rows: 1, maxlength: 1000, placeholder: 'Message', 'aria-label': 'Message', enterkeyhint: 'send' });
@@ -35,15 +36,25 @@ export function openChat(chat, { title, send, read, options, onclose }) {
     current = next;
     form.hidden = next.closed;
     if (!changed) return;
-    const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 120;
-    log.replaceChildren(...(next.messages.length ? next.messages.map((m) =>
-      h(m.mine ? 'div.bubble.mine' : 'div.bubble', null,
-        m.kind === 'want' && h('p.want-label', null, 'I want it'),
-        h('p.bubble-text', null, m.text),
-        h('p.bubble-time', null, when(m.at)))) : [h('p.empty', null, 'No messages.')]));
-    if (nearEnd || next.messages.at(-1)?.mine) log.scrollTop = log.scrollHeight;
+    draw(next.messages.at(-1)?.mine);
     seen();
   }
+  function draw(toEnd) {
+    const next = current;
+    const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 120;
+    log.replaceChildren(...(next.messages.length ? next.messages.map((m) =>
+      bubble(m)) : [h('p.empty', null, 'No messages.')]));
+    if (nearEnd || toEnd) log.scrollTop = log.scrollHeight;
+  }
+  function bubble(m) {
+    const about = m.kind === 'want' ? item?.(m) : null;
+    return h(`${about?.tap ? 'button' : 'div'}.bubble${m.mine ? '.mine' : ''}`, { onclick: about?.tap },
+      m.kind === 'want' && h('p.want-label', null, 'I want it'),
+      h('p.bubble-text', null, m.text),
+      about && h('p.bubble-status', null, about.label && h('span.tag', null, about.label), about.tap && h('span', null, 'Tap to mark')),
+      h('p.bubble-time', null, when(m.at)));
+  }
+  function refresh() { if (current) draw(false); }
   function seen() {
     const last = current?.messages.at(-1)?.id;
     if (last && current.unread && !document.hidden && !finished) { current.unread = 0; read(last); }
@@ -102,5 +113,5 @@ export function openChat(chat, { title, send, read, options, onclose }) {
   box.blur();
   update(chat);
   fit();
-  return { update, close, chatId: chat.id };
+  return { update, refresh, close, chatId: chat.id };
 }

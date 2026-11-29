@@ -189,6 +189,10 @@ function showChat() {
   chatWindow = openChat(chat, {
     title: list?.owner || chat.list,
     send: async (text, cid) => { newest++; const d = await call('/msg', { text, cid }); setChat(d.chat); return d.chat; },
+    item: (m) => {
+      const s = m.here && list?.items[m.item]?.s;
+      return s ? { label: s === 'sold' ? 'Sold out' : 'Pending' } : null;
+    },
     read: (upTo) => call('/read', { upTo }).catch(() => {}),
     onclose: () => { chatWindow = null; loadChat(); },
   });
@@ -246,6 +250,7 @@ function askName(item) {
 // ---------- list ----------
 
 function render() {
+  chatWindow?.refresh();
   if (gone) {
     drawNews();
     drawNotify();
@@ -271,7 +276,7 @@ function render() {
     $('view').replaceChildren(h('p.empty', null, query ? `Nothing matches “${query}”.` : 'Nothing on this list yet.'));
     return;
   }
-  const asked = new Set((chat?.messages || []).filter((m) => m.kind === 'want').map((m) => m.item));
+  const asked = new Set((chat?.messages || []).filter((m) => m.kind === 'want' && m.here).map((m) => m.item));
   $('view').replaceChildren(...groups.map(({ type, rows }) =>
     h('section.group', null,
       h('div.group-head', null, photo(type), h('div', null, h('h2', null, type.name), type.season && h('p.sub', null, type.season))),

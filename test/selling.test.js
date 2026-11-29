@@ -81,6 +81,49 @@ test('"I want it" opens one chat, and both sides can talk', async () => {
   assert.equal((await call(`/api/share/${share}/msg`, { Cookie: 'nd_guest=' + gk }, { text: 'x', cid: cid() })).status, 404);
 });
 
+test('one chat per person, across every list and link', async () => {
+  const { o, share } = await shop();
+  const { body } = await o('/ops', { ops: [{ t: 'set', list: 'have', item: CUBE, qty: 1, price: 700 }, { t: 'share', list: 'have' }] });
+  const second = body.doc.lists[0].share;
+  const gk = key();
+  const a = guest(gk, share);
+  const b = guest(gk, second);
+  await a('/want', { item: CUBE, name: 'Sam' });
+  assert.equal((await b('/want', { item: CUBE })).body.chat.messages.length, 2, 'no name needed, same chat, other list');
+  const { chats } = (await o('/chats')).body;
+  assert.equal(chats.length, 1);
+  const full = (await o('/chats/' + chats[0].id)).body.chat.messages;
+  assert.deepEqual(full.map((m) => [m.list, m.price]), [['sale', 550], ['have', 700]]);
+  assert.deepEqual((await b('/chat')).body.chat.messages.map((m) => [m.here, 'list' in m, 'price' in m]), [[false, false, false], [true, false, false]]);
+
+  // A new link to the same list still leads to the same chat; the old link keeps it too.
+  const again = (await o('/ops', { ops: [{ t: 'unshare', list: 'sale' }, { t: 'share', list: 'sale' }] })).body.doc.lists[2].share;
+  assert.equal((await guest(gk, again)('/want', { item: CUBE })).body.chat.messages.length, 2);
+  assert.equal((await a('/chat')).body.chat.messages.length, 2);
+  assert.equal((await guest(key(), share)('/chat')).body.chat, null, 'dead link, stranger');
+  assert.equal((await guest(key(), again)('/chat')).body.chat, null);
+
+  // Somebody else's shop is a different chat.
+  const other = await shop();
+  assert.equal((await guest(gk, other.share)('/chat')).body.chat, null);
+
+  // Blocking counts on every list.
+  await o(`/chats/${chats[0].id}/delete`, { block: true });
+  assert.equal((await b('/msg', { text: 'x', cid: cid() })).status, 403);
+  assert.equal((await guest(gk, again)('/want', { item: CUBE })).status, 403);
+});
+
+test('marking sold from a chat lands in Sold', async () => {
+  const { o, share } = await shop();
+  const g = guest(key(), share);
+  await g('/want', { item: CUBE, name: 'Sam' });
+  const id = (await o('/chats')).body.chats[0].id;
+  const { doc } = (await o('/ops', { ops: [{ t: 'sale', id: 'sale1', list: 'sale', item: CUBE, qty: 3, to: 'Sam', price: 550, at: 1, chat: id }] })).body;
+  assert.deepEqual([doc.sales[0].chat, doc.sales[0].to], [id, 'Sam']);
+  assert.equal((await g('')).body.items[CUBE].s, 'sold');
+  assert.ok(!JSON.stringify((await g('/chat')).body).includes('sale1'));
+});
+
 test('nobody else can read a chat', async () => {
   const { o, share } = await shop();
   await guest(key(), share)('/want', { item: CUBE, name: 'Ann' });

@@ -128,7 +128,32 @@ export class Hub extends DurableObject {
     this.sql.exec('CREATE INDEX IF NOT EXISTS watchers_share ON watchers (share, guest)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS dirty (share TEXT PRIMARY KEY, first INTEGER NOT NULL, due INTEGER NOT NULL, host TEXT NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+    this.upgrade();
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+  }
+
+  /** One-time change to older data: chats used to be one per link, now there's one per person. */
+  upgrade() {
+    this.sql.exec('CREATE TABLE IF NOT EXISTS chat_links (share TEXT NOT NULL, guest TEXT NOT NULL, chat TEXT NOT NULL, PRIMARY KEY (share, guest))');
+    if (this.sql.exec("SELECT 1 FROM meta WHERE k = 'one_chat'").toArray().length) return;
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('ALTER TABLE messages ADD COLUMN list TEXT');
+      this.sql.exec('CREATE INDEX IF NOT EXISTS chats_guest ON chats (account, guest)');
+      this.sql.exec(`UPDATE messages SET list = (SELECT s.list FROM shares s JOIN chats c ON c.share = s.id WHERE c.id = messages.chat) WHERE kind = 'want'`);
+      this.sql.exec('INSERT INTO chat_links (share, guest, chat) SELECT share, guest, id FROM chats');
+      const kept = new Map();
+      for (const c of this.sql.exec('SELECT * FROM chats WHERE blocked = 0 ORDER BY updated').toArray()) {
+        const who = c.account + c.guest;
+        const keep = kept.get(who);
+        if (!keep) { kept.set(who, c); continue; }
+        this.sql.exec('UPDATE messages SET chat = ? WHERE chat = ?', keep.id, c.id);
+        this.sql.exec('UPDATE chat_links SET chat = ? WHERE chat = ?', keep.id, c.id);
+        this.sql.exec('UPDATE chats SET updated = ?, list_name = ?, read_owner = MIN(read_owner, ?), read_guest = MIN(read_guest, ?) WHERE id = ?',
+          c.updated, c.list_name, c.read_owner, c.read_guest, keep.id);
+        this.sql.exec('DELETE FROM chats WHERE id = ?', c.id);
+      }
+      this.sql.exec("INSERT INTO meta (k, v) VALUES ('one_chat', '1')");
+    });
   }
 
   load(id) {
@@ -199,7 +224,8 @@ export class Hub extends DurableObject {
 
     if (what === 'live' && socket) {
       const tags = ['s:' + share];
-      if (guest && sameSite(req)) tags.push(`g:${share}:${guest}`);
+      const account = guest && sameSite(req) && this.accountBehind(share, guest);
+      if (account) tags.push(`g:${account}:${guest}`);
       return this.accept(tags, view || { gone: true });
     }
     if (!what && req.method === 'GET') return view ? json(view) : json({ gone: true }, 404);
@@ -216,7 +242,7 @@ export class Hub extends DurableObject {
     }
     if (what === 'chat' && req.method === 'GET') {
       const chat = guest && this.guestChat(share, guest);
-      return json({ key: guest ? key : null, chat: chat ? this.chatFor(chat, 'g') : null }, 200, guest ? guestCookie(key) : {});
+      return json({ key: guest ? key : null, chat: chat ? this.chatFor(chat, 'g', share) : null }, 200, guest ? guestCookie(key) : {});
     }
     if (what === 'news' && req.method === 'GET' && guest && view) return json(this.news(req, share, guest));
     if (what === 'push' && req.method === 'GET') return json({ key: (await this.vapid()).pub });
@@ -244,7 +270,7 @@ export class Hub extends DurableObject {
       return json({ ok: true });
     }
     if (what === 'want') {
-      const row = this.sql.exec('SELECT account FROM shares WHERE id = ?', share).toArray()[0];
+      const row = this.sql.exec('SELECT account, list FROM shares WHERE id = ?', share).toArray()[0];
       const item = view && typeof body.item === 'string' && Object.hasOwn(view.items, body.item) ? view.items[body.item] : null;
       if (!row || !forSale(item)) return json({ error: 'unavailable' }, 409);
       const owner = cookieKey(req);
@@ -261,23 +287,33 @@ export class Hub extends DurableObject {
           randomId(16), row.account, share, view.name, guest, name, Date.now());
         chat = this.guestChat(share, guest);
       }
+      this.sql.exec('INSERT OR REPLACE INTO chat_links (share, guest, chat) VALUES (?, ?, ?)', share, guest, chat.id);
       // Asking twice for the same thing just opens the chat again.
-      const asked = this.sql.exec("SELECT id FROM messages WHERE chat = ? AND kind = 'want' AND item = ?", chat.id, body.item).toArray().length;
+      const asked = this.sql.exec("SELECT id FROM messages WHERE chat = ? AND kind = 'want' AND item = ? AND list = ?", chat.id, body.item, row.list).toArray().length;
       if (!asked) {
         const name = ITEM_NAMES.get(body.item) || body.item.replace(/[.-]/g, ' ');
-        const res = this.say(req, chat, 'g', 'want', `${name}, ${money(item.p)}`, randomId(12), body.item, item.p);
+        const res = this.say(req, chat, 'g', 'want', `${name}, ${money(item.p)}`, randomId(12), { item: body.item, price: item.p, list: row.list });
         if (res) return res;
+        this.sql.exec('UPDATE chats SET list_name = ? WHERE id = ?', view.name, chat.id);
       }
-      return json({ chat: this.chatFor(this.guestChat(share, guest), 'g') }, 200, guestCookie(key));
+      return json({ chat: this.chatFor(this.guestChat(share, guest), 'g', share) }, 200, guestCookie(key));
     }
 
     const chat = this.guestChat(share, guest);
     if (!chat) return json({ error: 'not found' }, 404);
-    return this.chatAction(req, chat, 'g', what, body);
+    return this.chatAction(req, chat, 'g', what, body, share);
   }
 
   guestChat(share, guest) {
-    return this.sql.exec('SELECT * FROM chats WHERE share = ? AND guest = ?', share, guest).toArray()[0];
+    const row = this.sql.exec('SELECT account FROM shares WHERE id = ?', share).toArray()[0];
+    // While the link works, find the chat with whoever owns it. A block counts on all their lists.
+    if (row) return this.sql.exec('SELECT * FROM chats WHERE account = ? AND guest = ? ORDER BY blocked DESC LIMIT 1', row.account, guest).toArray()[0];
+    // After sharing stops, only people who already chatted through this link can get back in.
+    return this.sql.exec('SELECT c.* FROM chats c JOIN chat_links k ON k.chat = c.id WHERE k.share = ? AND k.guest = ?', share, guest).toArray()[0];
+  }
+
+  accountBehind(share, guest) {
+    return (this.sql.exec('SELECT account FROM shares WHERE id = ?', share).toArray()[0] || this.guestChat(share, guest))?.account;
   }
 
   // ---------- what changed ----------
@@ -363,14 +399,17 @@ export class Hub extends DurableObject {
     if (what === 'delete') {
       this.sql.exec('DELETE FROM messages WHERE chat = ?', chat.id);
       if (body.block) this.sql.exec('UPDATE chats SET blocked = 1 WHERE id = ?', chat.id);
-      else this.sql.exec('DELETE FROM chats WHERE id = ?', chat.id);
+      else {
+        this.sql.exec('DELETE FROM chat_links WHERE chat = ?', chat.id);
+        this.sql.exec('DELETE FROM chats WHERE id = ?', chat.id);
+      }
       this.tellChat(chat);
       return json({ ok: true });
     }
     return this.chatAction(req, chat, 'o', what, body);
   }
 
-  chatAction(req, chat, who, what, body) {
+  chatAction(req, chat, who, what, body, share) {
     if (what === 'read') {
       const last = this.sql.exec('SELECT MAX(id) AS n FROM messages WHERE chat = ?', chat.id).one().n || 0;
       const upTo = Math.min(last, Number.isInteger(body.upTo) ? body.upTo : 0);
@@ -385,21 +424,21 @@ export class Hub extends DurableObject {
       if (chat.blocked) return json({ error: 'closed' }, 403);
       const res = this.say(req, chat, who, 'text', text, who + cid);
       if (res) return res;
-      return json({ chat: this.chatFor(chat, who) });
+      return json({ chat: this.chatFor(chat, who, share) });
     }
     return json({ error: 'not found' }, 404);
   }
 
   /** Add a message and let the other side know. Returns a response only when it was refused. */
-  say(req, chat, who, kind, text, cid, item = null, price = null) {
+  say(req, chat, who, kind, text, cid, { item = null, price = null, list = null } = {}) {
     // A retry after a dropped connection must not post twice.
     if (this.sql.exec('SELECT id FROM messages WHERE chat = ? AND cid = ?', chat.id, cid).toArray().length) return null;
     if (this.tooFast(req, 'msg:', 40)) return json({ error: 'slow down' }, 429);
     const n = this.sql.exec('SELECT COUNT(*) AS n FROM messages WHERE chat = ?', chat.id).one().n;
     if (n >= MAX_MESSAGES) return json({ error: 'full' }, 409);
     const now = Date.now();
-    this.sql.exec('INSERT INTO messages (chat, who, kind, text, item, price, at, cid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      chat.id, who, kind, text, item, price, now, cid);
+    this.sql.exec('INSERT INTO messages (chat, who, kind, text, item, price, list, at, cid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      chat.id, who, kind, text, item, price, list, now, cid);
     this.sql.exec('UPDATE chats SET updated = ? WHERE id = ?', now, chat.id);
     this.tellChat(chat);
     const host = new URL(req.url).host;
@@ -408,9 +447,14 @@ export class Hub extends DurableObject {
       const subs = this.sql.exec('SELECT * FROM subs WHERE account = ?', chat.account).toArray();
       this.ctx.waitUntil(this.notify(subs, 'subs', host, { title, body: text.slice(0, 300), chat: chat.id, url: '/?chat=' + chat.id, tag: 'chat-' + chat.id }));
     } else {
-      const subs = this.sql.exec('SELECT * FROM watchers WHERE share = ? AND guest = ?', chat.share, chat.guest).toArray();
+      // They may watch several of these lists on one phone: tell each phone once.
+      const rows = this.sql.exec(`SELECT * FROM watchers WHERE guest = ? AND share IN
+        (SELECT id FROM shares WHERE account = ? UNION SELECT share FROM chat_links WHERE chat = ?)`, chat.guest, chat.account, chat.id).toArray();
+      const subs = [...new Map(rows.map((r) => [r.endpoint, r])).values()];
       const title = this.load(chat.account)?.doc.name || chat.list_name;
-      this.ctx.waitUntil(this.notify(subs, 'watchers', host, { title, body: text.slice(0, 300), chat: 'open', url: `/s/${chat.share}#chat`, tag: 'chat-' + chat.share }));
+      this.ctx.waitUntil(Promise.all(subs.map((sub) => this.notify([sub], 'watchers', host, {
+        title, body: text.slice(0, 300), chat: 'open', url: `/s/${sub.share}#chat`, tag: 'chat-' + chat.id,
+      }))));
     }
     return null;
   }
@@ -423,19 +467,24 @@ export class Hub extends DurableObject {
   }
 
   /** One chat as one side sees it. Says "mine" instead of who is who. */
-  chatFor(c, side) {
-    const rows = this.sql.exec('SELECT id, who, kind, text, item, at FROM messages WHERE chat = ? ORDER BY id', c.id).toArray();
+  chatFor(c, side, share) {
+    // The owner gets the list each item was on. The other side is only told if it's the list they have open.
+    const here = side === 'g' ? this.sql.exec('SELECT list FROM shares WHERE id = ?', share).toArray()[0]?.list : null;
+    const rows = this.sql.exec('SELECT id, who, kind, text, item, price, list, at FROM messages WHERE chat = ? ORDER BY id', c.id).toArray();
     const read = side === 'o' ? c.read_owner : c.read_guest;
     return {
       id: c.id, name: c.guest_name, list: c.list_name, closed: Boolean(c.blocked),
       unread: rows.filter((m) => m.who !== side && m.id > read).length,
-      messages: rows.map(({ who, ...m }) => ({ ...m, mine: who === side })),
+      messages: rows.map(({ who, list, price, ...m }) => ({
+        ...m, mine: who === side,
+        ...(m.kind !== 'want' ? {} : side === 'o' ? { list, price } : { here: Boolean(here) && list === here }),
+      })),
     };
   }
 
   tellChat(c) {
     this.tell('a:' + c.account, JSON.stringify({ chat: c.id }));
-    this.tell(`g:${c.share}:${c.guest}`, '{"chat":true}');
+    this.tell(`g:${c.account}:${c.guest}`, '{"chat":true}');
   }
 
   // ---------- phone notifications ----------

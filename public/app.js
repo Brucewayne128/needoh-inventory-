@@ -73,6 +73,7 @@ function render(full) {
   else if (list) drawList(list, full);
   else drawLists();
   refreshSheet?.();
+  chatWindow?.refresh();
 }
 
 // The search box is kept between redraws so typing is never interrupted.
@@ -356,14 +357,15 @@ function readPrice(text) {
 
 // ---------- sold ----------
 
-function openSale(listId, itemId) {
+function openSale(listId, itemId, chat, wantPrice) {
   const list = getList(listId);
   const it = itemOf(list, itemId);
   if (!it) return;
   const dlg = sheet('Sold: ' + itemName(itemId), () => {});
   refreshSheet = null;
-  const to = h('input.field', { id: 'sold-to', maxlength: 40, placeholder: 'Name', autocomplete: 'off' });
-  const price = h('input.field', { id: 'sold-price', inputmode: 'decimal', autocomplete: 'off', placeholder: 'No price', value: it.p === undefined ? '' : (it.p / 100).toFixed(2) });
+  const to = h('input.field', { id: 'sold-to', maxlength: 40, placeholder: 'Name', autocomplete: 'off', value: chat?.name || '' });
+  const each = it.p ?? wantPrice;
+  const price = h('input.field', { id: 'sold-price', inputmode: 'decimal', autocomplete: 'off', placeholder: 'No price', value: each == null ? '' : (each / 100).toFixed(2) });
   const problem = h('p.sub', { role: 'alert' });
   let qty = 1;
   const count = h('output', null, '1');
@@ -384,13 +386,13 @@ function openSale(listId, itemId) {
       e.preventDefault();
       const cents = readPrice(price.value);
       if (cents === undefined) { problem.textContent = 'Type a price like 5 or 5.50.'; return; }
-      edit({ t: 'sale', id: newListId(), list: listId, item: itemId, qty, to: to.value.trim(), price: cents, at: Date.now() });
+      edit({ t: 'sale', id: newListId(), list: listId, item: itemId, qty, to: to.value.trim(), price: cents, at: Date.now(), chat: chat?.id });
       dlg.finish();
       toast('Added to Sold');
     },
   },
     h('div', null, h('label.label', { for: 'sold-to' }, 'Who bought it?'), to,
-      asked.length > 0 && h('div.chips.flat', null, asked.map((n) => h('button.chip', { type: 'button', onclick: () => { to.value = n; } }, n)))),
+      !chat && asked.length > 0 && h('div.chips.flat', null, asked.map((n) => h('button.chip', { type: 'button', onclick: () => { to.value = n; } }, n)))),
     it.q > 1 && h('div.line', null, h('span.label.grow', null, 'How many?'), h('div.stepper', null, minus, count, plus)),
     left,
     h('div', null, h('label.label', { for: 'sold-price' }, 'Price each'), h('div.money', null, h('span', { 'aria-hidden': 'true' }, '$'), price), problem),
@@ -487,11 +489,50 @@ async function showChat(id) {
   const win = openChat(chat, {
     title: chat.name,
     send: async (text, cid) => (await api(`/api/chats/${id}/msg`, { text, cid })).chat,
+    item: (m) => wantStatus(chat, m),
     read: (upTo) => api(`/api/chats/${id}/read`, { upTo }).then(loadChats).catch(() => {}),
     options: () => { win.close(); openChatOptions(chat); },
     onclose: () => { if (chatWindow === win) chatWindow = null; loadChats(); },
   });
   chatWindow = win;
+}
+
+const statusName = (s) => (s === 'sold' ? 'Sold out' : s === 'pending' ? 'Pending' : 'Available');
+
+/** How an "I want it" in a chat stands now. */
+function wantStatus(chat, m) {
+  const it = itemOf(getList(m.list), m.item);
+  const sale = (store.doc.sales || []).findLast((s) => s.chat === chat.id && s.item === m.item && s.list === m.list);
+  return {
+    label: sale ? `Sold to ${sale.to || chat.name}` : it ? statusName(it.s) : 'Not on the list now',
+    tap: it && it.s !== 'sold' ? () => openWant(chat, m) : null,
+  };
+}
+
+function openWant(chat, m) {
+  const mark = (dlg, status) => {
+    const it = itemOf(getList(m.list), m.item);
+    if (it) edit({ t: 'set', list: m.list, item: m.item, qty: it.q, status });
+    dlg.finish();
+  };
+  sheet(itemName(m.item), (body, dlg) => {
+    const list = getList(m.list);
+    const it = itemOf(list, m.item);
+    if (!it) return dlg.finish();
+    const sold = it.s === 'sold';
+    body.replaceChildren(h('div.stack', null,
+      h('p.sub', null, [`${list.name}`, it.p !== undefined && money(it.p), !sold && `×${it.q}`, statusName(it.s)].filter(Boolean).join(' · ')),
+      !sold && it.s !== 'pending' && h('button.button', { onclick: () => mark(dlg, 'pending') }, 'Mark pending'),
+      !sold && h('button.button.main', { onclick: () => {
+        // Only one left: it goes straight to Sold. More than one: ask how many.
+        if (it.q > 1) { openSale(m.list, m.item, chat, m.price); return; }
+        edit({ t: 'sale', id: newListId(), list: m.list, item: m.item, qty: 1, to: chat.name, price: it.p ?? m.price, at: Date.now(), chat: chat.id });
+        dlg.finish();
+        toast(`Sold to ${chat.name}. It’s in Sold.`);
+      } }, `Mark sold to ${chat.name}`),
+      it.s === 'pending' && h('button.button', { onclick: () => mark(dlg, null) }, 'Make available again'),
+      sold && h('p', null, 'This is sold out. To undo it, open the Sold tab or change it on the list.')));
+  });
 }
 
 function openChatOptions(chat) {

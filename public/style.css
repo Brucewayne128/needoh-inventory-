@@ -171,6 +171,10 @@ dialog.chat { max-height: none; height: 88vh; height: 88dvh; }
 .bubble-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .want-label { font-weight: 800; }
 .bubble-time { font-size: 12px; opacity: .85; margin-top: 2px; }
+button.bubble { text-align: left; }
+button.bubble:active { opacity: .7; }
+.bubble-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; font-size: 14px; font-weight: 600; }
+.bubble-status .tag { background: var(--card); color: var(--ink); }
 .chat-problem { padding: 0 16px; color: var(--danger); }
 .composer { display: flex; align-items: flex-end; gap: 8px; padding: 8px 16px calc(env(safe-area-inset-bottom) + 10px); border-top: 1px solid var(--line); }
 textarea.field { resize: none; padding: 12px 14px; line-height: 1.4; max-height: 120px; font: inherit; color: inherit; }
