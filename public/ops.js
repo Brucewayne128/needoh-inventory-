@@ -5,6 +5,8 @@ const ITEM = /^[a-z0-9.-]{1,160}$/;
 const LIST = /^[a-z0-9]{4,32}$/;
 export const MAX_LISTS = 60;
 export const MAX_ITEMS = 2000;
+export const MAX_SALES = 2000;
+export const MAX_PRICE = 1_000_000; // $10,000
 
 export const clean = (s, max) =>
   String(s ?? '').replace(/\p{Cc}/gu, ' ').trim().slice(0, max);
@@ -12,6 +14,7 @@ export const clean = (s, max) =>
 export function newDoc() {
   return {
     name: '',
+    sales: [], // private: never part of a shared list
     lists: [
       { id: 'have', kind: 'have', name: 'My inventory', share: null, items: {} },
       { id: 'wish', kind: 'wish', name: 'Wish list', share: null, items: {} },
@@ -23,6 +26,29 @@ export function newDoc() {
 export function applyOp(doc, op, newShareId) {
   if (!op || typeof op !== 'object') return false;
   if (op.t === 'name') { doc.name = clean(op.name, 30); return true; }
+
+  if (op.t === 'saleset' || op.t === 'rmsale') {
+    const sale = doc.sales?.find((s) => s.id === op.id);
+    if (!sale) return false;
+    if (op.t === 'saleset') {
+      if (op.to !== undefined) sale.to = clean(op.to, 40);
+      if (op.paid !== undefined) sale.paid = Boolean(op.paid);
+      if (op.up !== undefined) sale.up = Boolean(op.up);
+      return true;
+    }
+    doc.sales.splice(doc.sales.indexOf(sale), 1);
+    const back = op.restock && doc.lists.find((l) => l.id === sale.list);
+    if (back) {
+      const old = Object.hasOwn(back.items, sale.item) ? back.items[sale.item] : null;
+      if (old || Object.keys(back.items).length < MAX_ITEMS) {
+        const q = Math.min(999, sale.qty + (old && old.s !== 'sold' ? old.q : 0));
+        back.items[sale.item] = { p: sale.p, ...old, q };
+        if (back.items[sale.item].p === undefined) delete back.items[sale.item].p;
+        if (old?.s === 'sold') delete back.items[sale.item].s;
+      }
+    }
+    return true;
+  }
 
   if (op.t === 'mklist') {
     const name = clean(op.name, 40);
@@ -43,8 +69,32 @@ export function applyOp(doc, op, newShareId) {
       if (q <= 0) { delete list.items[op.item]; return true; }
       const old = Object.hasOwn(list.items, op.item) ? list.items[op.item] : null;
       if (!old && Object.keys(list.items).length >= MAX_ITEMS) return false;
+      const next = { q };
       const note = op.note === undefined ? old?.n || '' : clean(op.note, 140);
-      list.items[op.item] = note ? { q, n: note } : { q };
+      if (note) next.n = note;
+      // Price is in cents. No price means it isn't being sold. A wish list is never for sale.
+      if (list.kind !== 'wish') {
+        const price = op.price === undefined ? old?.p : op.price;
+        if (Number.isInteger(price) && price >= 0 && price <= MAX_PRICE) next.p = price;
+        const status = op.status === undefined ? old?.s : op.status;
+        if (status === 'pending' || status === 'sold') next.s = status;
+      }
+      list.items[op.item] = next;
+      return true;
+    }
+    case 'sale': {
+      // Record who it went to and take it off the list, in one step.
+      const old = typeof op.item === 'string' && Object.hasOwn(list.items, op.item) ? list.items[op.item] : null;
+      doc.sales ??= [];
+      if (!old || old.s === 'sold' || list.kind === 'wish' || doc.sales.length >= MAX_SALES) return false;
+      if (typeof op.id !== 'string' || !LIST.test(op.id) || doc.sales.some((s) => s.id === op.id)) return false;
+      const want = Math.floor(Number(op.qty));
+      if (!(want >= 1)) return false;
+      const qty = Math.min(want, old.q);
+      const sale = { id: op.id, item: op.item, list: list.id, to: clean(op.to, 40), qty, at: Number.isSafeInteger(op.at) ? op.at : 0, paid: false, up: false };
+      if (Number.isInteger(op.price) && op.price >= 0 && op.price <= MAX_PRICE) sale.p = op.price;
+      doc.sales.push(sale);
+      if (qty < old.q) { old.q -= qty; if (old.s === 'pending') delete old.s; } else old.s = 'sold';
       return true;
     }
     case 'rename': {
@@ -73,5 +123,10 @@ export const publicView = (doc, list) => ({
   owner: doc.name, name: list.name, kind: list.kind, items: list.items,
 });
 
+/** Can somebody press "I want it" on this? */
+export const forSale = (item) => Boolean(item) && item.p !== undefined && item.s !== 'sold';
+
+export const money = (cents) => (cents === 0 ? 'Free' : `$${(cents / 100).toFixed(2)}`);
+
 export const countItems = (list) =>
-  Object.values(list.items).reduce((n, i) => n + i.q, 0);
+  Object.values(list.items).reduce((n, i) => n + (i.s === 'sold' ? 0 : i.q), 0);

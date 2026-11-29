@@ -12,6 +12,9 @@
   <meta property="og:image" content="/icon-512.png">
   <link rel="apple-touch-icon" href="/icon-180.png">
   <link rel="icon" type="image/png" href="/icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="NeeDoh list">
+  <link rel="manifest" crossorigin="use-credentials" href="">
   <link rel="stylesheet" href="/style.css">
   <script src="/theme.js"></script>
   <script type="module" src="/viewer.js"></script>
@@ -19,10 +22,13 @@
 <body class="viewer">
   <header class="top">
     <h1 id="title">NeeDoh list</h1>
+    <button class="round" id="chat" aria-label="Chat" hidden></button>
     <button class="round theme" data-theme-button aria-label="Switch theme"><span class="sun">☀︎</span><span class="moon">☾</span></button>
   </header>
   <main>
     <div class="meta"><span id="count"></span><span class="status" id="status" role="status"></span></div>
+    <div id="news" role="status"></div>
+    <div id="notify"></div>
     <input class="search" id="search" type="search" placeholder="Search this list" aria-label="Search this list" hidden>
     <div id="view"><p class="empty">Loading…</p></div>
   </main>

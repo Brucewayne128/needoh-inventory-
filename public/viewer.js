@@ -1,19 +1,72 @@
-import { h, swatch, photo, loadCatalog, groupItems, live } from '/common.js';
-import { countItems } from '/ops.js';
+import { h, icon, swatch, photo, loadCatalog, groupItems, live } from '/common.js';
+import { countItems, forSale, money } from '/ops.js';
+import { openChat } from '/chat.js';
+import { describe } from '/changes.js';
 
 const $ = (id) => document.getElementById(id);
 const shareId = location.pathname.split('/')[2] || '';
+const base = `/api/share/${shareId}`;
 let list = null;
 let gone = false;
+let chat = null;       // this person's chat about this list, once they've asked for something
+let chatWindow = null;
+let stopLive = null;
+let guest = null;
+let newest = 0;         // ignore chat answers that arrive out of order
+try { guest = localStorage.getItem('nd_guest'); } catch { /* private mode */ }
+const openedFromNote = location.hash === '#chat';
+// Opened from the Home Screen: pick up the key Safari handed over.
+const handed = /^#k=([0-9A-HJKMNP-TV-Z]{20})$/.exec(location.hash)?.[1];
+if (handed && !guest) keepGuest(handed);
+if (location.hash) history.replaceState(null, '', location.pathname);
+let news = { upTo: 0, changes: [] };
+let newsTurn = 0;
+let pushOn = false;
+
+const canPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const installed = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const isPhone = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+const ABC = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+function keepGuest(key) {
+  guest = key;
+  try { localStorage.setItem('nd_guest', key); } catch { /* private mode: the cookie still works */ }
+}
 
 const catalog = await loadCatalog().catch(() => null);
 $('search').addEventListener('input', render);
+$('chat').append(icon('chat'));
+$('chat').onclick = showChat;
 
 if (!catalog || !shareId) {
   $('view').replaceChildren(h('p.empty', null, catalog ? 'This link isn’t complete. Ask for it again.' : 'Couldn’t load. Check your connection and reload.'));
 } else {
-  const stop = live(`/api/share/${shareId}/live`, (msg) => {
-    if (msg.gone) { gone = true; list = null; stop(); } else list = msg;
+  await loadChat();
+  if (!guest) {
+    // First time here. The cookie had nothing either, so make a key and save it on the server's cookie.
+    keepGuest([...crypto.getRandomValues(new Uint8Array(20))].map((b) => ABC[b % 32]).join(''));
+    await loadChat();
+  }
+  // Only now does the Home Screen icon know which key to carry.
+  const tag = document.querySelector('link[rel="manifest"]');
+  if (tag) { const fresh = tag.cloneNode(); fresh.href = base + '/manifest'; tag.replaceWith(fresh); }
+  connect();
+  loadNews();
+  drawNotify();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadChat(); loadNews(); } });
+  if (openedFromNote) showChat();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', async (e) => { if (e.data?.chat) { await loadChat(); showChat(); } });
+    navigator.serviceWorker.register('/sw.js').then(() => syncPush(false)).then(drawNotify).catch(() => {});
+  }
+}
+
+function connect() {
+  stopLive?.();
+  stopLive = live(`${base}/live`, (msg) => {
+    if (msg.chat) { loadChat(); return; }
+    const changed = list !== null;
+    if (msg.gone) { gone = true; list = null; news.changes = []; } else { gone = false; list = msg; }
+    if (changed && list) loadNews();
     render();
   }, (on) => {
     $('status').textContent = gone ? '' : on ? 'Live' : 'Reconnecting…';
@@ -21,15 +74,188 @@ if (!catalog || !shareId) {
   });
 }
 
+// ---------- what changed ----------
+
+async function loadNews() {
+  const turn = ++newsTurn;
+  try {
+    const next = await call('/news');
+    if (turn === newsTurn) { news = next; drawNews(); }
+  } catch { /* shown next time */ }
+}
+function drawNews() {
+  if (!news.changes.length || gone) { $('news').replaceChildren(); return; }
+  const nameOf = (id) => {
+    const known = catalog.items.get(id);
+    return known ? [known.type.name, known.style.name].filter(Boolean).join(', ') : id.replace(/[.-]/g, ' ');
+  };
+  const n = news.changes.length;
+  $('news').replaceChildren(h('section.notice', null,
+    h('h2', null, `This list was updated (${n} change${n === 1 ? '' : 's'})`),
+    h('ul.news', null, news.changes.map((c) => h('li', null,
+      c.item && h('strong', null, nameOf(c.item)),
+      describe(c).map((line) => h('span', null, line))))),
+    h('button.button.main', { onclick: () => {
+      call('/seen', { upTo: news.upTo }).catch(() => {});
+      newsTurn++;
+      news = { upTo: news.upTo, changes: [] };
+      drawNews();
+    } }, 'Got it')));
+}
+
+// ---------- notifications ----------
+
+
+function drawNotify() {
+  const show = (...kids) => $('notify').replaceChildren(...kids);
+  if (gone || pushOn || (!canPush && !(isPhone && !installed)) || (canPush && Notification.permission === 'denied')) return show();
+  const problem = h('p.sub', { role: 'alert' });
+  show(h('button.button', { onclick: async (e) => {
+    if (isPhone && !installed) {
+      smallSheet('Get notified on this iPhone', h('p', null, 'iPhones only allow notifications from the Home Screen:'),
+        h('ol', null,
+          h('li', null, 'In Safari, tap Share, then Add to Home Screen.'),
+          h('li', null, 'Open the list from your Home Screen.'),
+          h('li', null, 'Tap “Notify me about changes” there.')));
+      return;
+    }
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      if ((await Notification.requestPermission()) === 'granted') await syncPush(true);
+      drawNotify();
+    } catch { problem.textContent = 'Couldn’t turn on notifications. Try again.'; button.disabled = false; }
+  } }, 'Notify me about changes'), problem);
+}
+async function syncPush(make) {
+  if (!canPush || Notification.permission !== 'granted') return;
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  // Permission covers the whole site, so only watch lists this person asked to watch.
+  let watching = false;
+  try { watching = localStorage.getItem('nd_watch_' + shareId) === '1'; } catch { /* private mode */ }
+  if (!make && !watching) return;
+  if (!sub) {
+    const { key } = await call('/push');
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  }
+  const { endpoint, keys } = sub.toJSON();
+  await call('/push', { endpoint, p256dh: keys.p256dh, auth: keys.auth });
+  try { localStorage.setItem('nd_watch_' + shareId, '1'); } catch { /* private mode */ }
+  pushOn = true;
+}
+
+// ---------- chat ----------
+
+async function call(path, body) {
+  let res;
+  try {
+    res = await fetch(base + path, {
+      method: body ? 'POST' : 'GET', cache: 'no-store',
+      headers: guest ? { 'X-Guest': guest } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch { throw new Error('No connection. Try again.'); }
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) return data;
+  throw new Error({
+    unavailable: 'Sorry, this isn’t available anymore.',
+    'own list': 'This is your own list. Open it on another phone to try this button.',
+    closed: 'This chat is closed.',
+    'slow down': 'That’s a lot at once. Wait a minute and try again.',
+    full: 'This chat is full.',
+  }[data.error] || 'That didn’t work. Try again.');
+}
+
+async function loadChat() {
+  const turn = ++newest;
+  try {
+    const data = await call('/chat');
+    if (turn !== newest) return; // a newer answer is on its way
+    if (data.key) keepGuest(data.key);
+    setChat(data.chat);
+  } catch { /* try again on the next change */ }
+}
+function setChat(next) {
+  chat = next;
+  $('chat').hidden = !chat;
+  $('chat').classList.toggle('unread', Boolean(chat?.unread) && !chatWindow);
+  $('chat').setAttribute('aria-label', chat?.unread ? `Chat, ${chat.unread} new` : 'Chat');
+  if (chatWindow) { if (chat) chatWindow.update(chat); else chatWindow.close(); }
+  render();
+}
+function showChat() {
+  if (!chat || chatWindow) return;
+  chatWindow = openChat(chat, {
+    title: list?.owner || chat.list,
+    send: async (text, cid) => { newest++; const d = await call('/msg', { text, cid }); setChat(d.chat); return d.chat; },
+    read: (upTo) => call('/read', { upTo }).catch(() => {}),
+    onclose: () => { chatWindow = null; loadChat(); },
+  });
+  $('chat').classList.remove('unread');
+}
+
+async function want(item, button) {
+  if (!chat) return askName(item);
+  button.disabled = true;
+  try { await sendWant(item); } catch (err) { alertSheet(err.message); }
+  button.disabled = false;
+}
+async function sendWant(item, name) {
+  const first = !chat;
+  newest++;
+  const data = await call('/want', { item, name });
+  setChat(data.chat);
+  if (first) connect(); // so new messages arrive live
+  showChat();
+}
+
+function smallSheet(title, ...body) {
+  const dlg = h('dialog', { 'aria-label': title },
+    h('div.sheet-head', null, h('div.grow', null, h('h2', null, title)),
+      h('button.round', { 'aria-label': 'Close', onclick: () => dlg.remove() }, icon('close'))),
+    h('div.sheet-body', null, ...body));
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+  return dlg;
+}
+const alertSheet = (text) => smallSheet(text);
+
+function askName(item) {
+  const name = h('input.field', { id: 'name', maxlength: 30, autocomplete: 'given-name', placeholder: 'Your first name' });
+  const problem = h('p.sub', { role: 'alert' });
+  const button = h('button.button.main', null, 'I want it');
+  const dlg = smallSheet('Who’s asking?', h('form.stack', {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      if (!name.value.trim()) { problem.textContent = 'Type your name first.'; name.focus(); return; }
+      button.disabled = true;
+      problem.textContent = '';
+      try {
+        await sendWant(item, name.value.trim());
+        dlg.remove();
+      } catch (err) { problem.textContent = err.message; button.disabled = false; }
+    },
+  },
+    h('p.sub', null, 'This opens a chat so you can work out the details. Use this same phone to come back to it.'),
+    h('div', null, h('label.label', { for: 'name' }, 'Your name'), name), problem, button));
+  name.focus();
+}
+
+// ---------- list ----------
+
 function render() {
   if (gone) {
+    drawNews();
+    drawNotify();
     $('title').textContent = 'Not shared anymore';
     document.title = 'NeeDoh list';
     $('count').textContent = '';
     $('status').textContent = '';
     $('status').classList.remove('on');
     $('search').hidden = true;
-    $('view').replaceChildren(h('p.empty', null, 'The owner stopped sharing this list.'));
+    $('view').replaceChildren(h('p.empty', null, chat ? 'This list isn’t shared anymore. Your chat is still here.' : 'The owner stopped sharing this list.'));
     return;
   }
   if (!list) return;
@@ -45,11 +271,21 @@ function render() {
     $('view').replaceChildren(h('p.empty', null, query ? `Nothing matches “${query}”.` : 'Nothing on this list yet.'));
     return;
   }
+  const asked = new Set((chat?.messages || []).filter((m) => m.kind === 'want').map((m) => m.item));
   $('view').replaceChildren(...groups.map(({ type, rows }) =>
     h('section.group', null,
       h('div.group-head', null, photo(type), h('div', null, h('h2', null, type.name), type.season && h('p.sub', null, type.season))),
-      rows.map((r) => h('div.row', null,
+      rows.map((r) => h(r.s === 'sold' ? 'div.row.sold' : 'div.row', null,
         swatch(r.name),
-        h('div.grow', null, h('span.row-name', null, r.name || 'One style'), r.n && h('p.sub', null, r.n)),
-        h('span.qty', null, `×${r.q}`))))));
+        h('div.grow', null,
+          h('span.row-name', null, r.name || 'One style'),
+          r.n && h('p.sub', null, r.n),
+          (r.p !== undefined || r.s) && h('p.price-line', null,
+            r.p !== undefined && h('span.price', null, money(r.p)),
+            r.s === 'pending' && h('span.tag.pending', null, 'Pending'),
+            r.s === 'sold' && h('span.tag', null, 'Sold out'))),
+        r.s !== 'sold' && h('span.qty', null, `×${r.q}`),
+        forSale(r) && !chat?.closed && (asked.has(r.id)
+          ? h('button.want.asked', { onclick: showChat }, 'Chat')
+          : h('button.want', { 'aria-label': `I want it: ${type.name} ${r.name}`, onclick: (e) => want(r.id, e.currentTarget) }, 'I want it')))))));
 }

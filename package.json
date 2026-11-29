@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --port 8799",
+    "dev": "wrangler dev --port 8799 --var TEST_PUSH_ORIGIN:http://127.0.0.1:8798 --var NOTIFY_DELAY_MS:700",
     "test": "node --test",
     "deploy": "wrangler deploy"
   },

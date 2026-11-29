@@ -18,7 +18,7 @@ export const showCode = (key) => key.match(/.{5}/g).join('-');
 
 export const store = {
   key: null, doc: newDoc(), synced: true, error: '',
-  onchange: () => {}, onproblem: () => {},
+  onchange: () => {}, onproblem: () => {}, onchat: () => {},
 };
 let base = newDoc();   // last copy the server confirmed
 let rev = 0;
@@ -76,7 +76,28 @@ export async function start() {
 
 function connect() {
   stopLive?.();
-  stopLive = live('/api/live', (msg) => { if (msg.rev > rev && !sending) pull(); });
+  stopLive = live('/api/live', (msg) => {
+    if (msg.chat) store.onchat(msg.chat);
+    else if (msg.rev > rev && !sending) pull();
+  });
+}
+
+/** Talk to the server as this phone's account. */
+export async function api(path, body) {
+  let out;
+  try {
+    out = await call(path, body ? { method: 'POST', body: JSON.stringify(body) } : { cache: 'no-store' });
+  } catch { throw new Error('No connection. Try again.'); }
+  if (out.status === 200) return out.body;
+  const err = new Error({ 'slow down': 'That’s a lot at once. Wait a minute and try again.', full: 'This chat is full.', closed: 'This chat is closed.' }[out.body.error] || 'That didn’t work. Try again.');
+  err.status = out.status;
+  throw err;
+}
+
+/** Make sure the server has an account for this phone (it makes one at the first edit). */
+export async function ensureAccount() {
+  if (rev === 0) edit({ t: 'name', name: store.doc.name });
+  return flush();
 }
 
 async function pull() {
