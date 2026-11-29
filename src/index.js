@@ -14,6 +14,7 @@ function changeText(changes) {
 const MAX_CHATS = 500;
 const MAX_MESSAGES = 1000;
 const MAX_CHANGES = 1000;     // kept per shared list
+const NUDGE_WAIT = 5 * 60_000; // between "check the new inventory" notifications for one list
 const MAX_WATCHERS = 300;     // phones notified per shared list
 
 const KEY = /^[0-9A-HJKMNP-TV-Z]{20}$/;
@@ -133,6 +134,9 @@ export class Hub extends DurableObject {
       told INTEGER NOT NULL, PRIMARY KEY (endpoint, share))`);
     this.sql.exec('CREATE INDEX IF NOT EXISTS watchers_share ON watchers (share, guest)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS dirty (share TEXT PRIMARY KEY, first INTEGER NOT NULL, due INTEGER NOT NULL, host TEXT NOT NULL)');
+    // "Check the new inventory": when it was last sent, and who has seen it.
+    this.sql.exec('CREATE TABLE IF NOT EXISTS nudges (share TEXT PRIMARY KEY, at INTEGER NOT NULL)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS nudges_seen (share TEXT NOT NULL, guest TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (share, guest))');
     this.sql.exec('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
     this.upgrade();
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
@@ -216,6 +220,7 @@ export class Hub extends DurableObject {
     if (req.headers.get('X-Key') === key && this.load(id)) {
       if (parts[0] === 'chats') return this.ownerChats(req, id, parts[1], parts[2]);
       if (parts[0] === 'push') return this.pushSettings(req, id);
+      if (parts[0] === 'nudge') return this.nudge(req, id, parts[1], url.host);
     }
     return json({ error: 'not found' }, 404);
   }
@@ -259,6 +264,10 @@ export class Hub extends DurableObject {
     if (what === 'seen') {
       const upTo = Math.min(this.lastChange(share), Number.isInteger(body.upTo) ? body.upTo : 0);
       this.sql.exec('UPDATE visits SET seen = MAX(seen, ?) WHERE share = ? AND guest = ?', upTo, share, guest);
+      const nudged = this.nudgedAt(share);
+      if (Number.isInteger(body.nudge) && nudged && body.nudge <= nudged && this.sql.exec('SELECT 1 FROM visits WHERE share = ? AND guest = ?', share, guest).toArray().length) {
+        this.sql.exec('INSERT INTO nudges_seen (share, guest, at) VALUES (?, ?, ?) ON CONFLICT (share, guest) DO UPDATE SET at = MAX(at, excluded.at)', share, guest, body.nudge);
+      }
       return json({ ok: true });
     }
     if (what === 'push') {
@@ -357,9 +366,43 @@ export class Hub extends DurableObject {
   news(req, share, guest) {
     const last = this.lastChange(share);
     const row = this.sql.exec('SELECT seen FROM visits WHERE share = ? AND guest = ?', share, guest).toArray()[0];
-    if (row) return { upTo: last, changes: this.changesSince(share, row.seen) };
-    if (!this.tooFast(req, 'visit:', 20)) this.sql.exec('INSERT INTO visits (share, guest, seen) VALUES (?, ?, ?)', share, guest, last);
-    return { upTo: last, changes: [] };
+    const at = this.nudgedAt(share);
+    if (row) {
+      const read = this.sql.exec('SELECT at FROM nudges_seen WHERE share = ? AND guest = ?', share, guest).toArray()[0]?.at || 0;
+      return { upTo: last, changes: this.changesSince(share, row.seen), nudge: at > read ? at : 0 };
+    }
+    if (!this.tooFast(req, 'visit:', 20)) {
+      this.sql.exec('INSERT INTO visits (share, guest, seen) VALUES (?, ?, ?)', share, guest, last);
+      if (at) this.sql.exec('INSERT OR REPLACE INTO nudges_seen (share, guest, at) VALUES (?, ?, ?)', share, guest, at);
+    }
+    return { upTo: last, changes: [], nudge: 0 };
+  }
+
+  nudgedAt(share) {
+    return this.sql.exec('SELECT at FROM nudges WHERE share = ?', share).toArray()[0]?.at || 0;
+  }
+
+  /** The bell on a list: tell everyone with its link to come and look. GET says who it would reach. */
+  async nudge(req, account, listId, host) {
+    const list = this.load(account).doc.lists.find((l) => l.id === listId);
+    if (!list?.share) return json({ error: 'not found' }, 404);
+    const share = list.share;
+    const wait = Math.max(0, this.nudgedAt(share) + NUDGE_WAIT - Date.now());
+    const subs = this.sql.exec('SELECT * FROM watchers WHERE share = ?', share).toArray();
+    if (req.method === 'GET') return json({ people: new Set(subs.map((s) => s.guest)).size, wait });
+    if (req.method !== 'POST') return json({ error: 'not found' }, 404);
+    if (wait) return json({ error: 'wait', wait }, 429);
+    const at = Date.now();
+    this.sql.exec('INSERT OR REPLACE INTO nudges (share, at) VALUES (?, ?)', share, at);
+    // Pages that are open now. "chat" keeps older open pages from taking this for a list.
+    this.tell('s:' + share, JSON.stringify({ chat: true, nudge: at }));
+    const view = this.view(share);
+    const sent = await this.notify(subs, 'watchers', host, {
+      title: list.kind === 'wish' ? 'Check the updated wish list' : 'Check the new inventory',
+      body: view.owner ? `${view.owner}: ${view.name}` : view.name, url: `/s/${share}`, tag: 'nudge-' + share,
+    });
+    const reached = new Set(subs.filter((s) => sent.has(s.endpoint)).map((s) => s.guest)).size;
+    return json({ people: reached, failed: new Set(subs.map((s) => s.guest)).size - reached });
   }
 
   async nextAlarm() {
@@ -521,13 +564,17 @@ export class Hub extends DurableObject {
   }
 
   async notify(subs, table, host, message) {
-    if (!subs.length) return;
+    const sent = new Set(); // endpoints that took it
+    if (!subs.length) return sent;
     const vapid = await this.vapid();
     await Promise.all(subs.map(async (sub) => {
       try {
-        if (!(await push(vapid, `https://${host}`, sub, message))) this.sql.exec(`DELETE FROM ${table} WHERE endpoint = ?`, sub.endpoint);
+        const result = await push(vapid, `https://${host}`, sub, message);
+        if (result === 'sent') sent.add(sub.endpoint);
+        else if (result === 'gone') this.sql.exec(`DELETE FROM ${table} WHERE endpoint = ?`, sub.endpoint);
       } catch (err) { console.warn('push failed', String(err)); }
     }));
+    return sent;
   }
 
   // ---------- lists ----------
@@ -552,7 +599,7 @@ export class Hub extends DurableObject {
         if (!before.has(l.share)) this.sql.exec('INSERT INTO shares (id, account, list) VALUES (?, ?, ?)', l.share, id, l.id);
       }
       for (const s of ended) {
-        for (const table of ['changes', 'visits', 'dirty']) this.sql.exec(`DELETE FROM ${table} WHERE share = ?`, s);
+        for (const table of ['changes', 'visits', 'dirty', 'nudges', 'nudges_seen']) this.sql.exec(`DELETE FROM ${table} WHERE share = ?`, s);
         this.sql.exec('DELETE FROM shares WHERE id = ?', s);
       }
       for (const l of after) if (before.has(l.share)) this.logChanges(l.share, JSON.parse(before.get(l.share)), publicView(acct.doc, l), host);

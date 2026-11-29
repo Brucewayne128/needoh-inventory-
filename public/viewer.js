@@ -19,7 +19,7 @@ const openedFromNote = location.hash === '#chat';
 const handed = /^#k=([0-9A-HJKMNP-TV-Z]{20})$/.exec(location.hash)?.[1];
 if (handed && !guest) keepGuest(handed);
 if (location.hash) history.replaceState(null, '', location.pathname);
-let news = { upTo: 0, changes: [] };
+let news = { upTo: 0, changes: [], nudge: 0 };
 let newsTurn = 0;
 let pushOn = false;
 
@@ -68,9 +68,10 @@ if (!catalog || !shareId) {
 function connect() {
   stopLive?.();
   stopLive = live(`${base}/live`, (msg) => {
+    if (msg.nudge) { loadNews(); return; }
     if (msg.chat) { loadChat(); return; }
     const changed = list !== null;
-    if (msg.gone) { gone = true; list = null; news.changes = []; } else { gone = false; list = msg; }
+    if (msg.gone) { gone = true; list = null; news.changes = []; news.nudge = 0; } else { gone = false; list = msg; }
     if (changed && list) loadNews();
     render();
   }, (on) => {
@@ -89,21 +90,22 @@ async function loadNews() {
   } catch { /* shown next time */ }
 }
 function drawNews() {
-  if (!news.changes.length || gone) { $('news').replaceChildren(); return; }
+  if ((!news.changes.length && !news.nudge) || gone) { $('news').replaceChildren(); return; }
   const nameOf = (id) => {
     const known = catalog.items.get(id);
     return known ? [known.type.name, known.style.name].filter(Boolean).join(', ') : id.replace(/[.-]/g, ' ');
   };
   const n = news.changes.length;
   $('news').replaceChildren(h('section.notice', null,
-    h('h2', null, `This list was updated (${n} change${n === 1 ? '' : 's'})`),
-    h('ul.news', null, news.changes.map((c) => h('li', null,
+    news.nudge > 0 && h('p.nudge', null, icon('bell'), h('strong', null, list?.kind === 'wish' ? 'Check the updated wish list!' : 'Check the new inventory!')),
+    n > 0 && h('h2', null, `This list was updated (${n} change${n === 1 ? '' : 's'})`),
+    n > 0 && h('ul.news', null, news.changes.map((c) => h('li', null,
       c.item && h('strong', null, nameOf(c.item)),
       describe(c).map((line) => h('span', null, line))))),
     h('button.button.main', { onclick: () => {
-      call('/seen', { upTo: news.upTo }).catch(() => {});
+      call('/seen', { upTo: news.upTo, nudge: news.nudge || 0 }).catch(() => {});
       newsTurn++;
-      news = { upTo: news.upTo, changes: [] };
+      news = { upTo: news.upTo, changes: [], nudge: 0 };
       drawNews();
     } }, 'Got it')));
 }

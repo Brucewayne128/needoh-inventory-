@@ -33,8 +33,10 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 $('back').append(icon('back'));
 $('settings').append(icon('gear'));
+$('bell').append(icon('bell'));
 $('back').onclick = () => go('lists');
 $('settings').onclick = openSettings;
+$('bell').onclick = openBell;
 
 const TABS = [['browse', 'NeeDohs', 'grid'], ['have', 'Inventory', 'box'], ['wish', 'Wish list', 'heart'], ['lists', 'My lists', 'lists'], ['chats', 'Chats', 'chat'], ['sold', 'Sold', 'tag']];
 $('tabs').append(...TABS.map(([id, label, ic]) => h('button', { 'data-tab': id, onclick: () => { if (id === 'browse' && tab !== 'browse') target = 'have'; go(id); } }, icon(ic), label)));
@@ -61,6 +63,7 @@ function render(full) {
   }
   $('back').hidden = !openList;
   const list = openList ? getList(openList) : getList(tab);
+  $('bell').hidden = !list;
   $('title').textContent = list ? list.name : { lists: 'My lists', chats: 'Chats', sold: 'Sold' }[tab] || 'All NeeDohs';
   const n = unread();
   const chatTab = $('tabs').querySelector('[data-tab=chats]');
@@ -717,6 +720,60 @@ function openShare(id) {
       h('a.button', { href: link, target: '_blank', rel: 'noopener' }, 'See what they see'),
       h('button.button.danger', { onclick: () => { edit({ t: 'unshare', list: id }); toast('Link turned off'); } }, 'Stop sharing')));
   });
+}
+
+// The bell: tell everyone with this list's link to come and look.
+function openBell() {
+  const id = openList || tab;
+  if (!getList(id)) return;
+  let info = null;
+  let problem = '';
+  let busy = false;
+  const dlg = sheet('Tell people to check this list?', (body, box) => {
+    const list = getList(id);
+    if (!list) return box.finish();
+    if (!list.share) {
+      body.replaceChildren(h('div.stack', null,
+        h('p', null, 'Nobody has a link to this list yet. Share it first.'),
+        h('button.button.main', { onclick: () => openShare(id) }, icon('share'), 'Share')));
+      return;
+    }
+    const minutes = info?.wait ? Math.ceil(info.wait / 60000) : 0;
+    const who = !info ? 'Checking…'
+      : info.people ? `${info.people === 1 ? '1 person' : info.people + ' people'} with pop-ups on will get a notification now. Everyone else with the link sees the message when they open the list.`
+        : 'Nobody has pop-ups on for this list yet. People with the link will see the message when they open the list.';
+    body.replaceChildren(h('div.stack', null,
+      h('p', null, list.kind === 'wish' ? 'It says “Check the updated wish list”.' : 'It says “Check the new inventory”.'),
+      !minutes && h('p.sub', null, who),
+      minutes > 0 && h('p.sub', null, `You just sent one. You can send another in ${plural(minutes, 'minute')}.`),
+      h('button.button.main', { disabled: busy || !info || minutes > 0, onclick: send }, icon('bell'), busy ? 'Sending…' : 'Send'),
+      h('p.sub', { role: 'alert' }, problem)));
+  });
+  async function look() {
+    problem = '';
+    try {
+      if (!(await flush())) throw new Error('No connection. Try again.');
+      info = await api('/api/nudge/' + id);
+    } catch (err) { problem = err.message; }
+    if (dlg.isConnected) refreshSheet?.();
+  }
+  async function send() {
+    if (busy) return;
+    busy = true; problem = '';
+    refreshSheet?.();
+    try {
+      await flush();
+      const { people, failed } = await api('/api/nudge/' + id, {});
+      dlg.finish();
+      toast(people ? `Sent to ${people === 1 ? '1 person' : people + ' people'}${failed ? `. ${failed} didn’t go through` : ''}` : failed ? 'The notification didn’t go through. They’ll see it when they open the list.' : 'Sent. They’ll see it when they open the list.');
+    } catch (err) {
+      busy = false;
+      await look();
+      if (err.status !== 429) problem = err.message;
+      if (dlg.isConnected) refreshSheet?.();
+    }
+  }
+  if (getList(id).share) look();
 }
 
 function openSettings() {

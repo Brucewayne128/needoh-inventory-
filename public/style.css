@@ -164,6 +164,7 @@ p.price-line { min-height: 24px; }
 
 .notice { background: var(--soft); border-radius: 18px; padding: 16px; margin-bottom: 14px; display: flex; flex-direction: column; gap: 10px; }
 .notice h2 { font-size: 18px; }
+.nudge { display: flex; align-items: center; gap: 10px; font-size: 18px; }
 .notice ol { margin: 0; padding-left: 22px; }
 .preview { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .preview.new { color: var(--ink); font-weight: 700; }

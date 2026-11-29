@@ -138,6 +138,42 @@ test('notifications really arrive, grouped, and only to the right people', async
   assert.equal(got.length, 4);
 });
 
+test('the bell tells everyone with the link to come and look', async (t) => {
+  const { got, sub, wait } = await phone(t);
+  const { k, ops, guest, share } = await shop();
+  const g = guest(key());
+  const late = guest(key());
+  await g('/news');
+  await late('/news');
+  await g('/push', sub('buyer'));
+  const nudge = (who, body) => call('/api/nudge/sale', { 'X-Key': who }, body);
+  assert.deepEqual((await nudge(k)).body, { people: 1, wait: 0 });
+  // Only the owner, and only for a shared list.
+  assert.equal((await nudge(key(), {})).status, 404);
+  assert.equal((await call('/api/nudge/sale', { 'X-Guest': key() }, {})).status, 404);
+  assert.equal((await call('/api/nudge/have', { 'X-Key': k }, {})).status, 404);
+
+  assert.deepEqual((await nudge(k, {})).body, { people: 1, failed: 0 });
+  await wait(1);
+  assert.deepEqual([got[0].to, got[0].title, got[0].body, got[0].url], ['/buyer', 'Check the new inventory', 'Pat: For sale', '/s/' + share]);
+  // No spamming.
+  const again = await nudge(k, {});
+  assert.equal(again.status, 429);
+  assert.ok(again.body.wait > 0);
+  await pause(300);
+  assert.equal(got.length, 1);
+
+  // People without pop-ups see it on the page until they say got it. Newcomers don't.
+  const { nudge: at } = (await late('/news')).body;
+  assert.ok(at > 0);
+  assert.equal((await guest(key())('/news')).body.nudge, 0);
+  await late('/seen', { upTo: 0, nudge: at });
+  assert.equal((await late('/news')).body.nudge, 0);
+  assert.equal((await g('/news')).body.nudge, at, 'each person on their own');
+  await ops({ t: 'unshare', list: 'sale' });
+  assert.equal((await nudge(k, {})).status, 404);
+});
+
 test('the Home Screen page opens the same list as the same person', async () => {
   const { share } = await shop();
   const gk = key();

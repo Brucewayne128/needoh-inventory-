@@ -63,7 +63,7 @@ export async function vapidHeader(vapid, endpoint, subject, now = Date.now()) {
   return `vapid t=${head}.${b64(sig)}, k=${vapid.pub}`;
 }
 
-/** Returns false when the phone has turned notifications off and should be forgotten. */
+/** Returns 'sent', 'refused', or 'gone' when the phone has turned notifications off and should be forgotten. */
 export async function push(vapid, subject, sub, message) {
   const res = await fetch(sub.endpoint, {
     method: 'POST',
@@ -75,5 +75,6 @@ export async function push(vapid, subject, sub, message) {
     body: await encrypt(JSON.stringify(message), sub.p256dh, sub.auth),
   });
   if (!res.ok) console.warn('push refused', res.status, new URL(sub.endpoint).hostname);
-  return res.status !== 404 && res.status !== 410;
+  if (res.ok) return 'sent';
+  return res.status === 404 || res.status === 410 ? 'gone' : 'refused';
 }
