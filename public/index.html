@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>NeeDoh Inventory</title>
+  <meta name="description" content="Track your NeeDoh collection, wish list and custom lists.">
+  <meta name="theme-color" content="#fbf7ff">
+  <meta name="apple-mobile-web-app-title" content="NeeDoh">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="icon" type="image/png" href="/icon-180.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/theme.js"></script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <button class="round" id="back" aria-label="Back" hidden></button>
+    <h1 id="title">NeeDoh</h1>
+    <button class="round" id="settings" aria-label="Settings"></button>
+    <button class="round theme" data-theme-button aria-label="Switch theme"><span class="sun">☀︎</span><span class="moon">☾</span></button>
+  </header>
+  <main id="view"><p class="empty">Loading…</p></main>
+  <nav class="tabs" id="tabs" aria-label="Main"></nav>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
