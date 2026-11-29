@@ -1,10 +1,16 @@
 import { DurableObject } from 'cloudflare:workers';
 import { applyOp, newDoc, publicView, countItems, clean, forSale, money } from '../public/ops.js';
-import { netChanges, sameItem } from '../public/changes.js';
+import { describe, netChanges, sameItem } from '../public/changes.js';
 import { allowedEndpoint, validKeys, newVapid, push } from './webpush.js';
 import catalog from '../public/catalog.json';
 
 const ITEM_NAMES = new Map(catalog.types.flatMap((t) => t.styles.map((s) => [s.id, s.name ? `${t.name}, ${s.name}` : t.name])));
+/** The words in a "list was updated" notification: the first few changes, newest first. */
+function changeText(changes) {
+  const lines = [...changes].reverse().map((c) => [c.item && (ITEM_NAMES.get(c.item) || c.item.replace(/[.-]/g, ' ')), describe(c).join('. ')].filter(Boolean).join(': ').slice(0, 90));
+  const more = lines.length - 3;
+  return [...lines.slice(0, 3), more > 0 && `and ${more} more`].filter(Boolean).join('\n');
+}
 const MAX_CHATS = 500;
 const MAX_MESSAGES = 1000;
 const MAX_CHANGES = 1000;     // kept per shared list
@@ -342,7 +348,7 @@ export class Hub extends DurableObject {
     this.sql.exec('DELETE FROM changes WHERE share = ? AND id <= (SELECT id FROM changes WHERE share = ? ORDER BY id DESC LIMIT 1 OFFSET ?)', share, share, MAX_CHANGES);
     if (!this.sql.exec('SELECT 1 FROM watchers WHERE share = ? LIMIT 1', share).toArray().length) return;
     // Wait for the editing to pause, so ten edits make one notification. Never longer than five waits.
-    const wait = Number(this.env.NOTIFY_DELAY_MS) || 60_000;
+    const wait = Number(this.env.NOTIFY_DELAY_MS) || 20_000;
     this.sql.exec(`INSERT INTO dirty (share, first, due, host) VALUES (?, ?, ?, ?)
       ON CONFLICT (share) DO UPDATE SET due = MIN(excluded.due, first + ?)`, share, at, at + wait, host, wait * 5);
   }
@@ -371,12 +377,12 @@ export class Hub extends DurableObject {
       const send = [];
       for (const w of this.sql.exec('SELECT * FROM watchers WHERE share = ?', d.share).toArray()) {
         const seen = this.sql.exec('SELECT seen FROM visits WHERE share = ? AND guest = ?', d.share, w.guest).toArray()[0]?.seen || 0;
-        const n = this.changesSince(d.share, Math.max(seen, w.told)).length;
+        const changes = this.changesSince(d.share, Math.max(seen, w.told));
         this.sql.exec('UPDATE watchers SET told = ? WHERE endpoint = ? AND share = ?', last, w.endpoint, d.share);
-        if (n) send.push([w, n]);
+        if (changes.length) send.push([w, changes]);
       }
-      await Promise.all(send.map(([w, n]) => this.notify([w], 'watchers', d.host, {
-        title: `${view.name} was updated`, body: `${n} change${n === 1 ? '' : 's'}. Tap to see.`, url: `/s/${d.share}`, tag: 'list-' + d.share,
+      await Promise.all(send.map(([w, changes]) => this.notify([w], 'watchers', d.host, {
+        title: `${view.name} was updated`, body: changeText(changes), url: `/s/${d.share}`, tag: 'list-' + d.share,
       })));
     }
     await this.nextAlarm();

@@ -107,7 +107,7 @@ test('notifications really arrive, grouped, and only to the right people', async
   await wait(1);
   await pause(1500);
   assert.equal(got.length, 1);
-  assert.deepEqual([got[0].to, got[0].title, got[0].body, got[0].url], ['/buyer', 'For sale was updated', '2 changes. Tap to see.', '/s/' + share]);
+  assert.deepEqual([got[0].to, got[0].title, got[0].body, got[0].url], ['/buyer', 'For sale was updated', 'Gumdrop, Blue: Added: ×1\nNice Cube, Pink: Price changed from $5.00 to $5.30', '/s/' + share]);
   assert.match(got[0].auth, /^vapid t=.+, k=.+/);
 
   // Edits to another list are nobody's business.

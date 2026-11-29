@@ -30,6 +30,7 @@ const ICONS = {
   lists: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
   chat: 'M4 5h16v11H10l-5 4v-4H4z',
   send: 'M12 19V5M6 11l6-6 6 6',
+  bell: 'M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4',
   tag: 'M3 12V4h8l10 10-7 7zM7.5 8h.01',
   gear: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5',
 };

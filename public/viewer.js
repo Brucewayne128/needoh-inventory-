@@ -26,6 +26,11 @@ let pushOn = false;
 const canPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 const installed = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 const isPhone = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+// iPhones only allow notifications from a Home Screen page, and only Safari-style browsers can make one.
+const needsHome = isPhone && !installed;
+const inApp = needsHome && !/Safari\//.test(navigator.userAgent);
+const canAsk = needsHome || canPush;
+const blocked = () => !needsHome && canPush && Notification.permission === 'denied';
 const ABC = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 function keepGuest(key) {
   guest = key;
@@ -56,8 +61,8 @@ if (!catalog || !shareId) {
   if (openedFromNote) showChat();
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', async (e) => { if (e.data?.chat) { await loadChat(); showChat(); } });
-    navigator.serviceWorker.register('/sw.js').then(() => syncPush(false)).then(drawNotify).catch(() => {});
-  }
+    navigator.serviceWorker.register('/sw.js').then(() => syncPush(false)).then(drawNotify).catch(() => {}).finally(() => setTimeout(offerNotify, 1200));
+  } else setTimeout(offerNotify, 1200);
 }
 
 function connect() {
@@ -105,27 +110,70 @@ function drawNews() {
 
 // ---------- notifications ----------
 
-
 function drawNotify() {
   const show = (...kids) => $('notify').replaceChildren(...kids);
-  if (gone || pushOn || (!canPush && !(isPhone && !installed)) || (canPush && Notification.permission === 'denied')) return show();
+  if (gone || !canAsk) return show();
+  if (pushOn) {
+    return show(h('div.notify-on', null, icon('bell'), h('p.grow', null, 'Pop-ups are on for this list.'),
+      h('button.chip', { onclick: async (e) => {
+        const button = e.currentTarget;
+        button.disabled = true;
+        try { await stopPush(); drawNotify(); } catch (err) { button.disabled = false; alertSheet(err.message); }
+      } }, 'Turn off')));
+  }
+  if (blocked()) return show(h('p.sub.notify-off', null, 'Notifications are blocked for this page. Allow them in your phone’s settings to get pop-ups when this list changes.'));
+  show(h('button.button.main', { onclick: askNotify }, icon('bell'), 'Get a pop-up when this list changes'));
+}
+
+/** Once per list, offer pop-ups without being asked. Home Screen pages have their own memory, so they ask again. */
+function offerNotify() {
+  if (gone || !list || !canAsk || pushOn || blocked() || chatWindow || document.querySelector('dialog[open]')) return;
+  const seen = 'nd_offer_' + shareId;
+  try {
+    if (localStorage.getItem(seen)) return;
+    localStorage.setItem(seen, '1');
+  } catch { return; /* can't remember the answer, so don't nag */ }
+  askNotify();
+}
+function askNotify() {
+  if (needsHome) {
+    smallSheet('Get a pop-up when this list changes',
+      h('p', null, 'iPhones only allow pop-ups from the Home Screen. It takes a few taps:'),
+      h('ol.steps', null,
+        inApp && h('li', null, 'Open this page in Safari.'),
+        h('li', null, 'Tap the Share button. If you don’t see it, tap ••• first.'),
+        h('li', null, 'Tap “Add to Home Screen”, then “Add”.'),
+        h('li', null, 'Open the list from your Home Screen.'),
+        h('li', null, 'Tap “Turn on pop-ups” and allow notifications.')));
+    return;
+  }
   const problem = h('p.sub', { role: 'alert' });
-  show(h('button.button', { onclick: async (e) => {
-    if (isPhone && !installed) {
-      smallSheet('Get notified on this iPhone', h('p', null, 'iPhones only allow notifications from the Home Screen:'),
-        h('ol', null,
-          h('li', null, 'In Safari, tap Share, then Add to Home Screen.'),
-          h('li', null, 'Open the list from your Home Screen.'),
-          h('li', null, 'Tap “Notify me about changes” there.')));
-      return;
-    }
-    const button = e.currentTarget;
-    button.disabled = true;
-    try {
-      if ((await Notification.requestPermission()) === 'granted') await syncPush(true);
-      drawNotify();
-    } catch { problem.textContent = 'Couldn’t turn on notifications. Try again.'; button.disabled = false; }
-  } }, 'Notify me about changes'), problem);
+  const dlg = smallSheet('Get a pop-up when this list changes?', h('div.stack', null,
+    h('p', null, 'Your phone will tell you what changed, even when this page is closed.'),
+    h('button.button.main', { onclick: async (e) => {
+      const button = e.currentTarget;
+      button.disabled = true;
+      problem.textContent = '';
+      try {
+        const answer = await Notification.requestPermission();
+        if (answer === 'granted') {
+          await syncPush(true);
+          const reg = await navigator.serviceWorker.ready;
+          reg.showNotification('Pop-ups are on', { body: `You’ll hear when ${list?.name || 'this list'} changes.`, icon: '/icon-180.png', tag: 'list-' + shareId, data: { url: location.pathname } }).catch(() => {});
+        }
+        if (answer === 'default') { button.disabled = false; return; }
+        drawNotify();
+        dlg.remove();
+      } catch { problem.textContent = 'Couldn’t turn on pop-ups. Try again.'; button.disabled = false; }
+    } }, 'Turn on pop-ups'),
+    h('button.button', { onclick: () => dlg.remove() }, 'Not now'), problem));
+}
+async function stopPush() {
+  const reg = await navigator.serviceWorker.ready;
+  const sub = await reg.pushManager.getSubscription();
+  if (sub) await call('/push', { endpoint: sub.endpoint, off: true });
+  try { localStorage.removeItem('nd_watch_' + shareId); } catch { /* private mode */ }
+  pushOn = false;
 }
 async function syncPush(make) {
   if (!canPush || Notification.permission !== 'granted') return;

@@ -57,6 +57,10 @@ main { max-width: 900px; margin: 0 auto; padding: 12px 16px calc(env(safe-area-i
 .news { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 10px; }
 .news li { display: flex; flex-direction: column; overflow-wrap: anywhere; }
 #notify .button { margin-bottom: 12px; }
+.notify-on { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.notify-on p { font-size: 15px; }
+.notify-off { margin-bottom: 12px; }
+.steps { margin: 12px 0 0; padding-left: 24px; display: flex; flex-direction: column; gap: 10px; }
 .chips { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; margin: 0 -16px; padding: 10px 16px; }
 .chips::-webkit-scrollbar { display: none; }
 .chip { flex: none; min-height: 40px; padding: 0 16px; border-radius: 20px; background: var(--soft); font-size: 15px; font-weight: 600; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
